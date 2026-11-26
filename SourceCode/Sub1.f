@@ -13,6 +13,13 @@ c      Sept 2026  Bhima: Implemented full Superposition Loop for u_r.
 c                        Renamed local ct to c_tang to fix global cT overwrite.
 c                        Added 3x outer span sweeps for abem consistency.
 c                        Fixed Hansen spanwise geometric projection (sin(kappa)).
+c      Oct 2026  corrections (see CHANGES.md):
+c                - kappa from the analytic spline slope dz/dr
+c                - cylinder start z_j = deflection at R_cyl (zbnd)
+c                - sign of the axial shift of the vortex cylinders
+c                - fallback iterations keep the Hansen correction
+c                - one sweep if RadialModel /= 2, sweep diagnostics
+c                - root scan (ctsec) made consistent with the solver
 c----------------------------------------------------------------------
        subroutine BEM(cP,cT,errb)
 c-----------------------------------------------------------------------
@@ -22,13 +29,14 @@ c-----------------------------------------------------------------------
       real slope, theta, dFx, dFz, kappa
       real ur, clintth, cdintth
       real cthr, dFzinc, stgp, ctinc, cdl, dz
-      real oopdefi, oopdefim1, dum
+      real oopdefi, dzdr, dum, rb, dabmax
       real term1, term2, term3, x, z
       real thick1, thick2, kg
       real gamma_t, gam, phi, w2, cn, c_tang, TL
       real aset, da, a_prev, a1, a2
       real a, dd, BB, cp_loc, ctloc, ctaer
-      integer ibs, j, nprs, na, izero, isweep
+      integer ibs, j, nprs, na, izero, isweep, nsweep
+      real funcBS, rtbis
       character*2 iters
       character*5 pstring
       character*20 nout2, nout3, nout4, nout5
@@ -71,15 +79,36 @@ c-----------------------------------------------------------------------
      +            'cTloc',' a_r ',' u_r '
 
       dr = (rtip-rroot)/float(nsec)
+c
+      if (DesMode)then
+         nspl = Nsec
+      else
+         nspl = ndes
+      end if
+c
+c     out-of-plane deflection at the annulus boundaries j = 0..nsec
+c     (start position z_j of the vortex cylinders, RadialModel = 2)
+c
+      do j = 0, nsec
+         rb = rroot + float(j)*dr
+         call SPLINT(rsecsp,oopdefsp,oopdefS,Nspl,rb,zbnd(j),dum)
+      end do
       
 c     Initialize abem arrays for the first superposition sweep
       do i=1,300
          abem(i)  = 0.3
          apbem(i) = 0.0
       end do
+c
+c     sections are only coupled through the vortex cylinders:
+c     without them (RadialModel /= 2) one sweep gives the same result
+c - Changed on - 11.10.2026
+      nsweep = 1
+      if (RadialModel .eq. 2) nsweep = 10
 
 c     OUTER SPAN ITERATIONS for Superposition Consistency
-      do isweep = 1, 3
+      do isweep = 1, nsweep
+         dabmax = 0.
          thick1 = 1.
          thick2 = 0.	
          thrust = 0.
@@ -109,8 +138,9 @@ c        BEGIN section loop
 
             call SPLINT(rsecsp,chsp   ,chS,   Nspl,r,chord,dummy)
             call SPLINT(rsecsp,twistsp,twistS,Nspl,r,twist,dummy)
-            call SPLINT(rsecsp,oopdefsp,oopdefS,Nspl,r,oopdefi,dummy)
-            call SPLINT(rsecsp,oopdefsp,oopdefS,Nspl,r-dr,oopdefim1,dum)
+c           deflection z(r) and its exact spline slope dz/dr
+            call SPLINT(rsecsp,oopdefsp,oopdefS,Nspl,r,oopdefi,dzdr)
+            rbem(i) = r
 
             if (twistb)then
                call twistbend(vwind,r,eltwist)
@@ -143,7 +173,7 @@ c        BEGIN section loop
               do ibs=1,na
                  do j = 0,1
                     a    = (ibs+j-1)*da
-                    dct(j) = funcBS(a,r,chord,twist,nprs,xp)
+                    dct(j) = funcBS(a,r,chord,twist)
                  end do
                  a1 = (ibs-1)*da
                  a2 =     ibs*da
@@ -151,8 +181,8 @@ c        BEGIN section loop
                  if(dd.lt.0.)then
                   izero = izero + 1
                   zero(izero) = rtbis(r,chord,twist,a1,a2,1.e-8)
-                  call ctsec(zero(izero),r,chord,twist,nprs,ctloc,ctaer,
-     +                aoabs(izero),xp)
+                  call ctsec(zero(izero),r,chord,twist,ctloc,ctaer,
+     +                aoabs(izero))
                  end if
                end do
                write(io4,211)r,izero,(zero(j),j=1,8)
@@ -175,19 +205,15 @@ c        BEGIN section loop
                apold = apnew
             end if   
 
-            if(izero.eq.1)then
-               iiters = 1
-               iters  = ' F'
-            else
-               iiters = 3
-               iters  = ' B'
-            end if
-            
+c           solver: 1 = fixed point (default)
+c                   2 = under-relaxed fixed point, last 10 iterations
+c                   3 = bisection around aset (disabled since 2023;
+c                       enable with: if(izero.ne.1) iiters = 3)
             iiters = 1
             iters  = ' F'
             if(iter.gt.maxiter-10)then
                iiters=2
-               iters = ' N'
+               iters = ' R'
             endif
 
             if (i .eq. 1) then
@@ -201,7 +227,7 @@ c          Unified Physics and Numerical Convergence Solver
 ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
             call Calc_Induction_Convergence(iiters, i, r, chord, twist,
      +              dr, aold, apold, a_prev, th, xp, oopdefi, 
-     +              oopdefim1, aset, da, anew, apnew, erri, phi, w2, 
+     +              dzdr, aset, da, anew, apnew, erri, phi, w2, 
      +              cn, c_tang, cthr, ur, gam, gamma_t, TL, clintth, 
      +              cdintth, kappa)
 ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
@@ -220,13 +246,14 @@ ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
            clo = clintth
            cdo = cdintth
 
+           dabmax  = max(dabmax, abs(anew-abem(i)))
            abem(i) = anew
            apbem(i)= apnew
 
            dFx = dTa * cos(kappa)
            dFz = dTa * sin(kappa)
 
-           if (isweep .eq. 3) then
+           if (isweep .eq. nsweep) then
               call BEMoutput(r, anew, apnew, TL, w2, chord, twist, phi, 
      +                    clo, cdo, cn, c_tang, dTa, dFta, gam, iter, 
      +                    erri, th, iters, dFx, dFz, kappa, cthr, ur)
@@ -240,6 +267,8 @@ ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
             thrust = thrust + dT
             torque = torque + dQ
          end do
+         if (nsweep .gt. 1) write(*,'(a,i2,a,e10.3)')
+     +      ' sweep ',isweep,': max change of a = ',dabmax
       end do
 
       pow = om*torque
@@ -267,7 +296,7 @@ ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
       
       write(ioout,103)'cP = ',cp
       write(ioout,103)'cT = ',cT
-      write(ioout,103)'cQ = ',cT/tsr
+      write(ioout,103)'cQ = ',cp/tsr
       write(ioout,103)'TSR = ',TSR
       write(ioout,103)'pitch = ',glopitch
       write(ioout,103)'errb  = ',errb
@@ -289,114 +318,128 @@ ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
 888   format(a10,2f12.6)
       end
 
-	function rtbis(r,chord,twist,x1,x2,xacc)
-	use mem
-	integer jmax, j
-	real rtbis, x1, x2, xacc, funcBS
-	real dx, f0, fmid, xmid
-	external funcBS
-	parameter (jmax=20)
-        nprs = indpro
-	fmid = funcBS(x2,r,chord,twist,nprs,xp)
-        f0   = funcBS(x1,r,chord,twist,nprs,xp)
-	if (f0*fmid.gt.0.) write(778,*)'root must be inside rtbis'
-	if (f0.lt.0.) then
-   	   rtbis = x1
-	   dx    = x2 - x1
-	else
-	   rtbis = x2
-	   dx    = x1 - x2
-	end if
-	do j = 1,jmax
-	   dx   = 0.5*dx
+c------------------------------------------------------------------------
+c       rtbis from NUMERICAL RECIPES pp 347 (bisection)
+c       Oct 2026: funcBS no longer needs nprs, xp (taken from mem)
+c------------------------------------------------------------------------
+      function rtbis(r,chord,twist,x1,x2,xacc)
+      use mem
+      integer jmax, j
+      real rtbis, x1, x2, xacc, funcBS
+      real r, chord, twist
+      real dx, f0, fmid, xmid
+      external funcBS
+      parameter (jmax=40)
+      fmid = funcBS(x2,r,chord,twist)
+        f0   = funcBS(x1,r,chord,twist)
+      if (f0*fmid.gt.0.) write(*,*)'rtbis: root not bracketed, r=',r
+      if (f0.lt.0.) then
+         rtbis = x1
+         dx    = x2 - x1
+      else
+         rtbis = x2
+         dx    = x1 - x2
+      end if
+      do j = 1,jmax
+         dx   = 0.5*dx
            xmid = rtbis + dx
-	   fmid = funcBS(xmid,r,chord,twist,nprs,xp)
- 	   if(fmid.le.0.)rtbis = xmid
-	   if(abs(dx).lt.xacc.or.fmid.eq.0.)return
-   	enddo
-	write(*,*)'too many bisections'
-888     format(a10,i4,f12.6)
+         fmid = funcBS(xmid,r,chord,twist)
+         if(fmid.le.0.)rtbis = xmid
+         if(abs(dx).lt.xacc.or.fmid.eq.0.)return
+      enddo
+      write(*,*)'too many bisections'
         end
-
-	function funcBS(a,r,chord,twist,nprs,xp)
-	use mem
-	nprs = indpro
-        call ctsec(a,r,chord,twist,nprs,ctloc,ctaer,aoas,xp)
-	funcBS = ctloc - ctaer
+c
+c------------------------------------------------------------------------
+c       residual of the momentum/blade-element balance for a given a
+c------------------------------------------------------------------------
+      function funcBS(a,r,chord,twist)
+      use mem
+      real funcBS, a, r, chord, twist, ctloc, ctaer, aoas
+        call ctsec(a,r,chord,twist,ctloc,ctaer,aoas)
+      funcBS = ctloc - ctaer
         return
-	end
-
-        subroutine ctsec(a,r,chord,twist,nprs,ctloc,ctaer,aoas,xp)
-	use mem
-        real clints(2), cdints(2)
-        integer nprs
-        aa   = a*(1.-a)/tsrloc
-        ap   = sqrt(aa+0.25) - 0.5
+      end
+c
+c------------------------------------------------------------------------
+c       ctsec: local thrust coefficient of an annulus for a given a
+c
+c       ctloc: momentum theory, same model as the fixed-point solver
+c              4 F a (1-a)                 for a <= acrit
+c              4 F (acrit**2+(1-2acrit)a)  for a >  acrit (Hansen)
+c       ctaer: blade element, sigma * cn * W**2 / V**2
+c              (equals sigma*cn*(1-a)**2/sin(phi)**2, but stays finite
+c               for a = 1)
+c       a' from a'(1+a') tsr_loc**2 = a(1-a)  (ideal rotor estimate)
+c
+c       Classical BEM only (no deflection kappa, no radial induction):
+c       the scan is a diagnostic of multiple solutions (BS.out).
+c       Oct 2026: x, ac were undefined; cn was compared with cT
+c       without sigma*W**2/V**2; a' used tsr_loc instead of tsr_loc**2;
+c       both thickness-interpolation polars were the same profile.
+c------------------------------------------------------------------------
+        subroutine ctsec(a,r,chord,twist,ctloc,ctaer,aoas)
+      use mem
+        real a, r, chord, twist, ctloc, ctaer, aoas
+        real tsl, ap, phi, w2, x, fp, sig, clv, cdv, cn
+        real FPR, RL
+c
+        tsl  = om*r/vwind
+        ap   = 0.5*(sqrt(1. + 4.*a*(1.-a)/(tsl*tsl)) - 1.)
         phi  = atan2(vwind*(1.-a), (r*om*(1.+ap)))
-        w2   =     (vwind*(1.-a))**2 + (r*om*(1.+ap))**2
-        phid = 180.*phi/pi
-        aoas = phid-twist
-        FP     = FPR(x,phi)
-	 do k =0,1
-            do j=1,300
-               aoasp(j) = 0.
-               clsp (j) = 0.
-               clss (j) = 0.
-               cdsp (j) = 0.
-               cdss (j) = 0.
-            enddo
-            k2 = np(nprs)
-	    do j=1,k2
-               aoasp(j) = aoain(nprs,j)
-               clsp (j) = clin (nprs,j)
-               clss (j) = cls  (nprs,j)
-               cdsp (j) = cdin (nprs,j)
-               cdss (j) = cds  (nprs,j)
-            enddo	 
-            call SPLINT
-     +      (aoasp,clsp,clss,Np(nprs),aoas,clints(k+1),dummy)
-            call SPLINT
-     +      (aoasp,cdsp,cdss,Np(nprs),aoas,cdints(k+1),dummy)
-	 enddo
-        clint = xp*clints(1)+(1.-xp)*clints(2)
-        cdint = xp*cdints(1)+(1.-xp)*cdints(2)
-        cn   = clint*cos(phi) + cdint*sin(phi)  
-        cta  = clint*sin(phi) - cdint*cos(phi)  
-        ctaer  = cn
-        cp = 4.*a*(1.-a)**2
-        if(a.gt.ac)then
-           ctloc = 4.*a*(1.-0.25*(5.-3.*a)*a)*FP
+        if (phi .lt. 1.e-4) phi = 1.e-4
+        w2   = (vwind*(1.-a))**2 + (r*om*(1.+ap))**2
+        aoas = 180.*phi/pi - twist
+c
+        call AeroAt(aoas, clv, cdv)
+        cn   = clv*cos(phi) + cdv*sin(phi)
+c
+        x    = r/rtip
+        fp   = FPR(x,phi)*RL(x,phi)
+        sig  = B*chord/(2.*pi*r)
+c
+        ctaer = sig*cn*w2/(vwind*vwind)
+        if (a .gt. acrit) then
+           ctloc = 4.*fp*(acrit*acrit + (1.-2.*acrit)*a)
         else
-           ctloc = 4.*a*(1.-a)
+           ctloc = 4.*fp*a*(1.-a)
         endif
-	return
-101     format(7f12.4)
-	end
-	
-
-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+      return
+      end
+c
+ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
       subroutine Calc_Induction_Convergence(iiters, isec, r, chord, 
      +           twist, dr, aold, apold, a_prev, th, xp, oopdefi, 
-     +           oopdefim1, aset, da, anew, apnew, erri, phi, w2, 
+     +           dzdr, aset, da, anew, apnew, erri, phi, w2, 
      +           cn, c_tang, cthr, ur, gam, gamma_t, TL, clintth, 
      +           cdintth, kappa)
+c---------------------------------------------------------------------------
+c     Oct 2026:
+c     - dzdr  : exact slope of the deflection spline (was oopdefim1)
+c     - z_j   : deflection at the cylinder radius R_cyl (zbnd, set in
+c               BEM); was the spline 2nd-derivative array oopdefS(j)
+c     - axial shift: uz_cyl = uz_cyl + duz_shift (sign checked against
+c               direct integration of vortex rings)
+c     - iiters = 2 keeps the Hansen correction, under-relaxed
+c     - a' clamp (>= -0.5) restored, erri protected against anew = 0
 c---------------------------------------------------------------------------
       use mem
       integer iiters, isec
       real r, chord, twist, dr, aold, apold, a_prev, th, xp
-      real oopdefi, oopdefim1, aset, da
+      real oopdefi, dzdr, aset, da
       real anew, apnew, erri, phi, w2, cn, c_tang, cthr
       real ur, gam, gamma_t, TL, clintth, cdintth, kappa
       
-      real dz, phid, cdl
+      real phid, cdl
       real R_cyl, k2, k, term1, term2, term3
       real a_in, a_out, da_j, gamma_tj
       real AA, kG, sigH, ahansen, a_guess, a1, a2, denom
-      
       real z_j, dz_ij, v_norm, v_tang
       real uz_cyl, uz_total, duz_shift, step_z, Z_ring
       real k2_ring, k_ring, term_front, term_K, term_E, duz_ring
-      integer n_steps, n
+      real FPR, RL, rtbis, relax
+      integer n_steps, n, j
+      parameter (relax = 0.5)
       
       real Elliptic_K, Elliptic_E
       external Elliptic_K, Elliptic_E
@@ -404,11 +447,12 @@ c---------------------------------------------------------------------------
       a_guess = aold
 
 c     --- Part 1: Kinematics & Blade Deflection ---
+c     local cone angle from the analytic slope of the deflection spline
+c     (planar blade: dzdr = 0 -> kappa = 0, conic: constant kappa)
       if (r .le. rroot) then
          kappa = 0.0
       else
-         dz    = oopdefi - oopdefim1
-         kappa = atan(dz / dr)
+         kappa = atan(dzdr)
       endif 
 
 c     ==================================================================
@@ -421,16 +465,9 @@ c     ==================================================================
          do j = 0, nsec
             R_cyl = rroot + float(j) * dr
             
-            ! Retrieve the axial coordinate of the emitting cylinder (z_j)
-            if (j .eq. 0) then
-               z_j = oopdefS(1)
-            else if (j .gt. 0 .and. j .le. nsec) then
-               z_j = oopdefS(j)
-            else
-               z_j = oopdefS(nsec)
-            endif
-            
-            ! PROFESSOR'S FIX 2: Calculate axial position dependence
+            ! axial start position of cylinder j = blade deflection at
+            ! its radius R_cyl (computed once per BEM call in zbnd)
+            z_j   = zbnd(j)
             dz_ij = oopdefi - z_j 
 
             ! Induction inside boundary R_cyl
@@ -465,7 +502,8 @@ c     ==================================================================
                term3 = (2.0 / k) * Elliptic_E(k2)
                ur = ur + term1 * (term2 - term3)
                
-               ! 2. Calculate Axial Velocity Shift (u_z) via Numerical Integration
+               ! 2. Axial velocity of the cylinder part between its
+               !    start z_j and the plane of the point (rings)
                duz_shift = 0.0
                if (abs(dz_ij) .gt. 0.01) then
                   n_steps = 10
@@ -478,7 +516,7 @@ c     ==================================================================
                      if (k2_ring .ge. 1.0) k2_ring = 0.999999
                      k_ring = sqrt(k2_ring)
                      
-                     term_front = 1.0 / sqrt((R_cyl + r)**2 + Z_ring**2)
+                     term_front = 1.0/sqrt((R_cyl + r)**2 + Z_ring**2)
                      term_K = Elliptic_K(k2_ring)
                      term_E = Elliptic_E(k2_ring) * 
      +                        (R_cyl**2 - r**2 - Z_ring**2) / 
@@ -489,7 +527,9 @@ c     ==================================================================
                      duz_shift = duz_shift + duz_ring
                   enddo
                endif
-               uz_cyl = uz_cyl - duz_shift
+c              point downstream of the cylinder start (dz_ij > 0) sees
+c              the extra rings -> more axial induction (sign corrected)
+               uz_cyl = uz_cyl + duz_shift
             endif
          enddo
          gamma_t = 2.0 * vwind * (a_guess - a_prev)
@@ -533,35 +573,32 @@ c     NUMERICAL ROOT FINDING
       TL = FPR(r/rtip, phi) * RL(r/rtip, phi)
       AA = B * chord * cn / (8. * pi * TL * r * (sin(phi))**2)
 
-      select case(iiters)
-      case (1)
-         anew  = AA / (1. + AA)
-         if (anew.gt.0.4) then
-            sigH = chord * B / (2. * pi * r)
-            kG   = 4. * TL * sin(phi)*sin(phi) / (sigH * cn)
-            anew = ahansen(kG, 0.4)
-         end if
-         if (anew.ge.0.99) anew = 0.99
-
-      case (2)
-         anew  = AA / (1. + AA) 
-
-      case (3)
+      if (iiters .eq. 3) then
+c        (3) bisection around aset (classical BEM residual, ctsec)
          a1    = max(0., aset - da)
          a2    = min(aset + da, 1.)
          anew  = rtbis(r, chord, twist, a1, a2, 1.e-6)
+      else
+c        (1) fixed point with Glauert/Hansen correction for a > acrit
+         anew  = AA / (1. + AA)
+         if (anew.gt.acrit) then
+            sigH = chord * B / (2. * pi * r)
+            kG   = 4. * TL * sin(phi)*sin(phi) / (sigH * cn)
+            anew = ahansen(kG, acrit)
+         end if
+         if (anew.ge.0.99) anew = 0.99
+c        (2) last 10 iterations: same physics, under-relaxed
+         if (iiters .eq. 2) anew = aold + relax*(anew - aold)
+      endif
 
-      case default
-      end select 
-
-      erri  = abs(anew - aold) / abs(anew)
+      erri  = abs(anew - aold) / max(abs(anew), 1.e-6)
       denom = 8. * TL * pi * r * sin(phi) * cos(phi)
       apnew = (B * chord * c_tang) / denom
       apnew = apnew / (1. - apnew)
+      if (apnew .lt. -0.5) apnew = -0.5
 
       return
       end
-cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
 
 c=======================================================================
       subroutine BEMoutput(r, anew, apnew, TL, w2, chord, twist, phi, 
@@ -596,12 +633,15 @@ c     --- Task 4: Calculate radial induction factor ---
 
 c=======================================================================
 c     Task 1: Subroutine Get_Aero_Coeffs
+c     Oct 2026: aerodynamic look-up moved to AeroAt (also used by the
+c     root scan); weight xp stored in mem (xpro) and limited to [0,1];
+c     safe fall-back if no profile is thinner than th
 c=======================================================================
       subroutine Get_Aero_Coeffs(th, xp, clintth, cdintth)
       use mem
       real th, xp, clintth, cdintth
-      real clint(2), cdint(2), dummy, dth
-      integer k, kk, k2, j
+      real dth
+      integer k
 
       do k =1,nopr
          if (th.lt.prothick(k))then 
@@ -611,39 +651,51 @@ c=======================================================================
              goto 123
          endif
       end do     
+c     th thinner than every profile (should not happen: th >= minthick)
+      k      = nopr
+      indpro = nopr
 
   123 if(k.eq.1) indpro=2      
       nameprout = namepr(k)
 
-      do k =0,1
-         do j=1,300
-            aoasp(j) = 0.
-            clsp (j) = 0.
-            clss (j) = 0.
-            cdsp (j) = 0.
-            cdss (j) = 0.
-         enddo
+c     xp = weight of the thicker profile (indpro-1)
+      dth =  prothick(indpro)-prothick(indpro-1)
+      xp  = (prothick(indpro)-th)/dth
+      if (xp .lt. 0.) xp = 0.
+      if (xp .gt. 1.) xp = 1.
+      xpro = xp
+
+      call AeroAt(aoab, clintth, cdintth)
+      return
+      end
+
+c=======================================================================
+c     AeroAt: cL, cD at angle of attack aoa (deg), interpolated between
+c     profiles indpro (thinner) and indpro-1 (thicker) with weight xpro
+c=======================================================================
+      subroutine AeroAt(aoa, clv, cdv)
+      use mem
+      real aoa, clv, cdv
+      real clint(2), cdint(2), ys
+      integer k, kk, nn, j
+
+      do k = 0,1
          kk = indpro-k
-         k2 = np(kk)
-         do j=1,k2
+         nn = np(kk)
+         do j=1,nn
             aoasp(j) = aoain(kk,j)
             clsp (j) = clin (kk,j)
             clss (j) = cls  (kk,j)
             cdsp (j) = cdin (kk,j)
             cdss (j) = cds  (kk,j)
          enddo	 
-         call SPLINT
-     +   (aoasp,clsp,clss,Np(kk),aoab,clint(k+1),dummy)
-         call SPLINT
-     +   (aoasp,cdsp,cdss,Np(kk),aoab,cdint(k+1),dummy)
+         call SPLINT(aoasp,clsp,clss,nn,aoa,clint(k+1),ys)
+         call SPLINT(aoasp,cdsp,cdss,nn,aoa,cdint(k+1),ys)
       enddo
 
-      dth =  prothick(indpro)-prothick(indpro-1)
-      xp  = (prothick(indpro)-th)/dth
-      clintth = xp*clint(2)+(1.-xp)*clint(1)
-      if (clintth.gt. 3.)clintth= 3.
-      if (clintth.lt.-2.)clintth=-2.
-      cdintth = xp*cdint(2)+(1.-xp)*cdint(1)
-
+      clv = xpro*clint(2)+(1.-xpro)*clint(1)
+      if (clv.gt. 3.)clv= 3.
+      if (clv.lt.-2.)clv=-2.
+      cdv = xpro*cdint(2)+(1.-xpro)*cdint(1)
       return
       end

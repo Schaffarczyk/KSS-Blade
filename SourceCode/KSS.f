@@ -37,6 +37,10 @@ c	report at overleaf
 c      02 Dec 2025
 c       root chord
 c----Update by Bhima Masare on 11.08.2026 (added RadialModel Flag) 
+c      Oct 2026  corrections (see CHANGES.md):
+c                arrays zeroed after allocation, wind/pitch sweep
+c                reaches end values, cP/cT-max only in analysis,
+c                ImpThick block moved into design mode
 c
 c------------------------------------------------------------------------------------------
 	program KSS
@@ -74,6 +78,28 @@ c
 
         allocate(abem(1:npol)   ,stat=status) 
         allocate(apbem(1:npol)  ,stat=status)	
+c
+c       zero all work arrays: allocate does not initialise memory
+c       (oopdefsp/oopdefS are only filled in Analysis -> design mode
+c       and BlaDes files without a deflection column see zeros)
+c
+        do i = 1,nsp
+           rsecsp(i)   = 0.
+           twistsp(i)  = 0.
+           chsp(i)     = 0.
+           chs(i)      = 0.
+           twists(i)   = 0.
+           chspsm(i)   = 0.
+           twistspsm(i)= 0.
+           oopdefsp(i) = 0.
+           oopdefS(i)  = 0.
+        end do
+        do i = 1,npol
+           abem(i)  = 0.
+           apbem(i) = 0.
+        end do
+        nseltw = 0
+        icutout= 0
 c
 	call date_and_time(date,timea,zone,values)
 c
@@ -375,8 +401,11 @@ c
 c
 c        loops for wind- and pitch
 c
-         dvwind = (vwinde-vwinda)/float(nwind)
-         dpitch = (glopitche-glopitcha)/float(npitch)
+c        (n-1) intervals so that the last point equals the end value
+         dvwind = 0.
+         if(nwind.gt.1) dvwind = (vwinde-vwinda)/float(nwind-1)
+         dpitch = 0.
+         if(npitch.gt.1)dpitch = (glopitche-glopitcha)/float(npitch-1)
 c          write(*,*)glopitche, glopitcha,npitch,dpitch
 c          write(iouttemp,109)'tsr','pitch','cP'
          do j = 1,npitch
@@ -429,11 +458,11 @@ c
             end do
          write(iouttemp ,107)
          write(iouttemp3,107)
+         write(iouttemp6,107)
          end do
          close(Unit=iouttemp)
          close(Unit=iouttemp3)
          close(Unit=iouttemp6)
-       endif
 c
 c      END not.design
 c
@@ -455,6 +484,8 @@ c
 112    format(3f10.4)
        close(Unit=iouttemp2)
        close(Unit=iouttemp4)
+       endif
+c      (cP-max/cT-max now written inside the analysis block)
 c
 c---------------------------------------------------------------------
 c
@@ -509,21 +540,20 @@ c
              end do
            end if
 c
-	else
-        end if 
-c
 c-----------------------------------------------------------------------
 c      improve THICKNESS: read improved thickness distribution
+c      (moved inside the design block: iout5 only exists in design mode)
 c-----------------------------------------------------------------------
 c
-	   if(impThick)then
+           if(impThick)then
               write(*,*)'IMPROVE thickness'
               filename   ='./ThickDis.new'
-               call ThickPrep(filename)
-	       call bem(cP,cT,errb)
-               ibem = ibem + 1
-               write(iout5,201)ibem,'. iter cP/cT = ',cP,cT
- 	   end if
+              call ThickPrep(filename)
+              call bem(cP,cT,errb)
+              ibem = ibem + 1
+              write(iout5,201)ibem,'. iter cP/cT = ',cP,cT
+           end if
+        end if
 c
 c-----------------------------------------------------------------------
 c      perform additional twist improvement loops because of new thickness

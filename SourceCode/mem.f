@@ -18,6 +18,19 @@ c
       integer nwind
       integer DesSchema
       integer RadialModel
+c
+c     ---- added Oct 2026 (corrected version) -------------------------
+c     chroot, cldesavr : were local variables, now shared (design mode)
+c     nseltw, icutout  : size of the twist-bend table (El-Twist.dat)
+c     rbem(i)          : radius of BEM station i (used by improveTWIST)
+c     zbnd(j)          : out-of-plane deflection at annulus boundary j
+c     xpro             : thickness interpolation weight of current
+c                        section (set in Get_Aero_Coeffs)
+c     acrit            : critical a for the Glauert/Hansen correction
+      real chroot, cldesavr
+      integer nseltw, icutout
+      real rbem(300), zbnd(0:300), xpro
+      real, parameter :: acrit = 0.4
  
       real twmax, chmax
       real pi, eps

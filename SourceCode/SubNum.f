@@ -62,7 +62,7 @@ c
 	INTEGER N, K, KHI, KLO
 c
 	REAL XA(N),Y2A(N),YA(N)
-	REAL A,B,H,X,Y,YS, eps
+	REAL A,B,H,X,Y,YS, eps, XHI
 c
 	eps = 1.e-5
 c
@@ -78,20 +78,21 @@ c
 	GOTO 1
 	ENDIF
 	H=XA(KHI)-XA(KLO)
-	IF(abs(H).lt.eps)then
-	    XA(KHI) = XA(KLO) + 2.*eps
-            H=XA(KHI)-XA(KLO)
-c            write(*,*) 'BAD XA INPUT IN splint',H
-	end if
-	A=(XA(KHI)-X)/H
+c
+c       Oct 2026: coincident nodes are handled with a local copy;
+c       before, XA(KHI) of the caller's array was overwritten
+c
+	IF(abs(H).lt.eps) H = 2.*eps
+	XHI = XA(KLO) + H
+	A=(XHI-X)/H
 	B=(X-XA(KLO))/H
 	y=a*ya(klo)+b*ya(khi)+
 c
      +  ((a**3-a)*y2a(klo)+(b**3-b)*y2a(khi))*(h**2)/6.
 c
-        YS=(YA(KHI)-YA(KLO))/(XA(KHI)-XA(KLO)) - 
-     +     ((3.*A*A-1.)/6.)*(xa(khi)-xa(klo))*y2a(klo) +
-     +     ((3.*b*b-1.)/6.)*(xa(khi)-xa(klo))*y2a(khi)
+        YS=(YA(KHI)-YA(KLO))/H - 
+     +     ((3.*A*A-1.)/6.)*H*y2a(klo) +
+     +     ((3.*b*b-1.)/6.)*H*y2a(khi)
 C
 c	write(125,*)'splint',y
 c

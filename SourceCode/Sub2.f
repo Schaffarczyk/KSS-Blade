@@ -4,26 +4,53 @@ c
 c	
 c     2022 May  23: twist limiter changed
 c     2022 June 14: implementation of Jens' 
+c     Oct 2026: abem/apbem are interpolated from the BEM stations
+c               rbem(:) to the design stations rsecsp(:) (they differ
+c               when rroot > 0); linearisation of
+c               tan(phi) = (1-a)/(tsr_loc (1+a')) now includes cos^2(phi)
 c
 c--------------------------------------------------
       use mem
 c
-      real ab1,ab2
+      real ab1,ab2, rr, x, ai, api, w, tsrl, tphi, c2phi, da, dphi
+      real aopt
+      integer i, nt, kb
 c
       write(*,*)'START improve TWIST *********'
 c
       nt = nsec
 c
-c     use from BEM: d phi = -1/(tsr_loc (1+ a')) d a
+c     use from BEM: d phi = -cos^2(phi)/(tsr_loc (1+ a')) d a
 c
-      write(*,100)'r','a-old','da','dphi'
+      write(*,100)'r','a-bem','da','dphi'
 c
       do i =1,nt
          rr = rsecsp(i)
          x  = rr/rtip
-         da     =  aopt(DesSchema,x)- abem(i)
-         tsrloc = tsr*rr/rtip
-         dphi   =-da/(tsrloc*(1.+apbem(i)))
+c
+c        induction of the last BEM run at rr (linear, clamped at ends)
+c
+         if (rr .le. rbem(1)) then
+            ai  = abem(1)
+            api = apbem(1)
+         else if (rr .ge. rbem(nsec)) then
+            ai  = abem(nsec)
+            api = apbem(nsec)
+         else
+            kb = 1
+            do while (rbem(kb+1) .lt. rr)
+               kb = kb + 1
+            end do
+            w   = (rr - rbem(kb))/(rbem(kb+1) - rbem(kb))
+            ai  = (1.-w)*abem(kb)  + w*abem(kb+1)
+            api = (1.-w)*apbem(kb) + w*apbem(kb+1)
+         end if
+c
+         da     = aopt(DesSchema,x) - ai
+         tsrl   = tsr*rr/rtip
+         tphi   = (1.-ai)/(tsrl*(1.+api))
+         c2phi  = 1./(1.+tphi*tphi)
+         dphi   = -c2phi*da/(tsrl*(1.+api))
          dphi   = 180.*dphi/pi
 c
 c        2022 06 17: no negative twist change
@@ -31,10 +58,10 @@ c
          if(dphi.lt.0.)dphi=0.
          twistsp(i)= twistsp(i) + dphi
 c
-c        25 05 2022: mintwist arbitrarily set to -7°
+c        25 05 2022: mintwist arbitrarily set to -7 deg
 c
-	 if(twistsp(i).lt.-7.)twistsp(i) = -7.
-	 write(*,101)rsecsp(i),abem(i),da,dphi
+         if(twistsp(i).lt.-7.)twistsp(i) = -7.
+         write(*,101)rsecsp(i),ai,da,dphi
       end do
       write(*,*)
 c
@@ -60,7 +87,8 @@ c
 	character*30 filename
 c
       Intemp  = 19
-      OPEN(UNIT=intemp,FILE=filename,Form='formatted',status='unknown')
+c     Oct 2026: status 'old' -> clear error if the file is missing
+      OPEN(UNIT=intemp,FILE=filename,Form='formatted',status='old')
       irth = 1
       write(*,'(2a10)')'R','Thick'
 99    read(intemp,*,END=98,ERR=98)dthr(irth),dthth(irth)
@@ -69,10 +97,15 @@ c
          goto 99
 98    Close(UNIT=intemp)
       irth = irth-1
-      write(*,*)'From ',nread,' : ',irth,' data read'
+      write(*,*)'From ',trim(filename),' : ',irth,' data read'
+      if (irth .lt. 2) then
+         write(*,*)'thickness distribution: >= 2 points needed'
+         stop
+      end if
 c
       AB1=(dthth(2)   - dthth(1))     /(dthr(2)   -dthr(1))
-      AB2=(dthth(irth)- dthth(irth-1))/(dthr(irth)-dthth(irth-1))
+c     Oct 2026: denominator was dthr(irth)-dthth(irth-1) (typo)
+      AB2=(dthth(irth)- dthth(irth-1))/(dthr(irth)-dthr(irth-1))
       CALL SPLINE(dthr,dthth,irth,AB1,AB2,dthsp)
 c
       write(*,*)'thickness spline GENERATED'
@@ -92,7 +125,7 @@ c
 c
       nt = nsec
 c
-c     smooth chord
+c     smooth twist
 c
       call Bezier(twistsp,twistspsm,nt)
 c
@@ -120,8 +153,20 @@ c
 c------------------------------------------------------------------------
 	subroutine Analysis
 c------------------------------------------------------------------------
-c      
+c     Oct 2026: robust reading of BlaDes.in for any blade type
+c       - any number of header/comment lines (a line is data if it
+c         starts with three numbers)
+c       - 5 columns: r, twist, chord, airfoil, out-of-plane deflection
+c         4 columns: r, twist, chord, airfoil -> deflection = 0 (planar)
+c       - tabs and Windows line ends (CR) are accepted
+c       - warnings for unknown airfoil names and non-increasing r
+c------------------------------------------------------------------------
       use mem
+c
+      character*200 line
+      character*100 pname
+      real rv, tv, cv, ov, zmax
+      integer ios, nhead, ic, i, j
 c
       write(*,*)
       write(*,*) '***************************************'
@@ -132,36 +177,83 @@ c
       OPEN(UNIT=IOIN, FILE=NIN, FORM='FORMATTED',STATUS='OLD')
 C
       write(*,787)'Blade description from ',NIN
-      write(*,786)'r-sec','twist','chord','airfoil name'
-786   format(3a14,a14)
+      write(*,786)'r-sec','twist','chord','airfoil name','oop-defl.'
+786   format(3a14,2x,a14,2x,a10)
 787   format(2a25)
 c
-C     Blade Description if present (BlaDes.in)
-C 
-      ! Skip the first TWO lines (headers/comments)
-      READ(IOIN,*)
-      READ(IOIN,*)
-c
-c     read in nd lines from BladeDes
-c
-      Nd = 0 
- 20   Nd = Nd+1
-c     
 c     2021 Nov 25:   iprno must be consitent with names
 c     -> BlaDes and Prothick have to be "synchronous"
 c
+      Nd    = 0
+      nhead = 0
+ 20   READ(IOIN,'(a)',END=21) line
 c
-c1234567890
-      READ(IOIN,*,END=21,ERR=21) rsecsp(nd), twistsp(nd),
-     + chsp(nd), namedesin(nd), oopdefsp(nd)
-      Write(*,'(3f14.4,2x,a14,2x,f10.3)') rsecsp(nd),
+c     tabs and carriage returns -> blanks
+c
+      do ic = 1, len(line)
+         if (ichar(line(ic:ic)).eq.9 .or. ichar(line(ic:ic)).eq.13)
+     +      line(ic:ic) = ' '
+      end do
+      if (len_trim(line) .eq. 0) goto 20
+c
+c     5 columns (with deflection), else 4 columns (planar blade)
+c
+      ov = 0.
+      read(line,*,iostat=ios) rv, tv, cv, pname, ov
+      if (ios .ne. 0) then
+         ov = 0.
+         read(line,*,iostat=ios) rv, tv, cv, pname
+      end if
+c
+c     not a data line: header or comment
+c
+      if (ios .ne. 0) then
+         nhead = nhead + 1
+         goto 20
+      end if
+c
+      if (Nd .ge. 200) then
+         write(*,*)'BlaDes.in: more than 200 stations, rest ignored'
+         goto 21
+      end if
+      Nd = Nd + 1
+      rsecsp(nd)    = rv
+      twistsp(nd)   = tv
+      chsp(nd)      = cv
+      namedesin(nd) = pname
+      oopdefsp(nd)  = ov
+      Write(*,'(3f14.4,2x,a14,2x,f10.4)') rsecsp(nd),
      + twistsp(nd), chsp(nd), namedesin(nd), oopdefsp(nd)
       goto 20
 C
  21   close(ioin)
-      nd = nd-1
       ndes = nd
-      write(*,*)nd,' lines of blade description read'
+      write(*,*)nd,' lines of blade description read, ',
+     +          nhead,' header/comment lines skipped'
+      if (nd .lt. 4) then
+         write(*,*)'BlaDes.in: at least 4 stations are needed - STOP'
+         stop
+      end if
+c
+c     radius must increase strictly (spline / binary search)
+c
+      do i = 2, nd
+         if (rsecsp(i) .le. rsecsp(i-1)) write(*,*)
+     +      'WARNING BlaDes.in: r not increasing at line ',i
+      end do
+c
+c     deflection summary
+c
+      zmax = 0.
+      do i = 1, nd
+         zmax = max(zmax, abs(oopdefsp(i)))
+      end do
+      if (zmax .eq. 0.) then
+         write(*,*)'out-of-plane deflection: none (planar blade)'
+      else
+         write(*,'(a,f8.3,a)')' out-of-plane deflection: max |z| = ',
+     +      zmax,' m'
+      end if
 c
 c     add glopitch to twist
 c
@@ -170,12 +262,16 @@ c
       end do	     
 c
 c     check that all profile names are specified 
+c     (iprno = 0: name not in ProThick.in. Note: the polars used in BEM
+c      are chosen from the thickness distribution ThickDis.in)
 c
       do i = 1, nd
+         iprno(i) = 0
          do j = 1,nopr
-            if (namedesin(i).eq.namepr(j)) goto 31
+            if (namedesin(i).eq.namepr(j)) iprno(i) = j
          enddo
-31       iprno(i) = j
+         if (iprno(i) .eq. 0) write(*,*)'WARNING airfoil ',
+     +      trim(namedesin(i)),' (BlaDes.in) not in ProThick.in'
       end do
 c
 C     prepare SPLINE INTERPOLATION of blade data 
@@ -306,16 +402,30 @@ c
 c
 c          guess avr cL-des for estimation of location of max chord
 c
+c          Oct 2026: chroot and cldesavr are now in module mem (were
+c          uninitialised locals). rchmax = radius where the Betz chord
+c          of chBe reaches chmax, i.e. the inverse of
+c          c(r) = c0/sqrt(4/9+(tsr r/R)^2), c0 = 16 pi R/(9 B cL tsr)
+c          (the old expression 9 B cL tsr chmax/(16 pi) was inverted)
+c
            cldess  = cldesavr
-           rchmax  = (9.*B*cldess*tsr*chmax)/(16.*pi)
+           rchmax  = 0.
+           if (cldess .gt. 0.) then
+              chb0 = 16.*pi*rtip/(9.*B*cldess*tsr)
+              arg  = (chb0/chmax)**2 - 4./9.
+              if (arg .gt. 0.) rchmax = rtip/tsr*sqrt(arg)
+           end if
+           if (i .eq. 1) write(*,'(a,f8.3,a,f8.3)')
+     +        ' Design: cL-des avr = ',cldess,'  r(chmax) = ',rchmax
            dch     = chmax  - chroot
            drr     = rchmax - rroot
-           stch    = dch/drr
-           abb     = chmax - stch *rchmax
-           chtrans = abb + stch*rloc
 c
-c          (2) transition from root to max chard
-           if(rloc.gt.rroot.and.rloc.lt.rchmax)chloc=chtrans
+c          (2) transition from root to max chord
+           if (drr .gt. 0.) then
+              stch    = dch/drr
+              chtrans = chroot + stch*(rloc-rroot)
+              if(rloc.gt.rroot.and.rloc.lt.rchmax)chloc=chtrans
+           end if
 c
 c          (3) root section
            if(rloc.lt.rroot)chloc=chroot
@@ -349,6 +459,13 @@ c
 	end do
         close(unit=iout)
         close(unit=ioutd)
+c
+c     Oct 2026: design mode has no deflection data -> planar blade
+c
+        do i = 1,nsec
+           oopdefsp(i) = 0.
+           oopdefS(i)  = 0.
+        end do
 c
 c     do i =1,nsec
 c
@@ -436,6 +553,9 @@ c
 c
 	real rthpr(20)
 	character*20 nout2
+	character*200 pline
+	real va, vl, vd
+	integer ios, ic, nlift
 c
 	write(*,*)'Routine AIRFOILS ******************'
 c
@@ -498,8 +618,13 @@ c------------------------------------------------------------------------------
 c     analysis and interpolaton of aerodynamic data 
 c------------------------------------------------------------------------------
 c
+c     Oct 2026: cldesavr (module mem) = mean design cL of the
+c     lifting profiles only (cylinders with cL = 0 excluded)
       cldesavr = 0.
+      nlift    = 0
 c
+c     Oct 2026: unit number was never assigned
+      IOut2 = 14
       Nout2 = 'ProProp.out'
       OPEN(UNIT=IOut2,FILE=Nout2,FORM='FORMATTED',STATUS='unknown')
 c
@@ -516,17 +641,40 @@ c     nopr = number of profiles
          IOIN   = 10
          NIN   = namepr(i) // ".aer"
          OPEN(UNIT=IOIN,FILE=NIN,FORM='FORMATTED',STATUS='OLD')
+c
+c        Oct 2026: line-by-line reading. A data line starts with three
+c        numbers (aoa [deg], cL, cD); further columns (cm, ...) are
+c        ignored. Header/comment/blank lines are skipped, tabs and
+c        Windows line ends (CR) are accepted. Max. 300 points.
+c
          Np(i) = 0 
- 30      Np(i) = Np(i)+1
-         READ(IOIN,*,END=31,ERR=30)aoain(i,np(i)),clin(i,np(i)),
-     +                             cdin(i,np(i)), dummy
-c
-c	 write(*,99)aoain(i,np(i)),clin(i,np(i)),cdin(i,np(i))
-99       format(3f10.4)
-c
+ 30      READ(IOIN,'(a)',END=31) pline
+         do ic = 1, len(pline)
+            if (ichar(pline(ic:ic)).eq.9.or.ichar(pline(ic:ic)).eq.13)
+     +         pline(ic:ic) = ' '
+         end do
+         read(pline,*,iostat=ios) va, vl, vd
+         if (ios .ne. 0) goto 30
+         if (Np(i) .ge. 300) then
+            write(*,*)'WARNING ',trim(nin),': > 300 points, rest',
+     +                ' ignored'
+            goto 31
+         end if
+         Np(i) = Np(i)+1
+         aoain(i,np(i)) = va
+         clin(i,np(i))  = vl
+         cdin(i,np(i))  = vd
+         if (np(i) .gt. 1) then
+            if (aoain(i,np(i)) .le. aoain(i,np(i)-1)) write(*,*)
+     +         'WARNING ',trim(nin),': aoa not increasing, point',np(i)
+         end if
          goto 30
 c
-31       np(i) = np(i)-1
+31       close(ioin)
+         if (np(i) .lt. 4) then
+            write(*,*)'ERROR ',trim(nin),': less than 4 polar points'
+            stop
+         end if
 c
 c	 write(*,*)'airfoil: ',namepr(i),np(i),' lines'
 c        np(i) number of lines in profile "i" 
@@ -568,6 +716,7 @@ c---------------------------------------------------------------
 c        search for aoa at which cL = 0. 
 c--------------------------------------------------------------
 c
+        indzero = 0
 	 do j = 1,np(i)
             if(aoain(i,j).gt.-20.and.aoain(i,j).lt.20.)then
 	       if (clin(i,j).lt.0.)then
@@ -594,7 +743,10 @@ c
         write(iout2,123)nin,optprrad,gzmax,optaoa(i),optcl(i),
      +  maxaoa(i),maxcl(i),zeroaoa(i),zeroslope(i),np(i)
 c 
-        cldesavr = cldesavr + optcl(i)
+        if (optcl(i) .gt. 1.e-3) then
+           cldesavr = cldesavr + optcl(i)
+           nlift    = nlift + 1
+        end if
 c        write(*,*)'cldesavr ',cldesavr
 c
 C        SPLINE INTERPOLATION 
@@ -642,7 +794,7 @@ c
 c
 123   format(a8,8f12.4,i12)
 c
-      cldesavr = cldesavr/float(nopr)
+      if (nlift .gt. 0) cldesavr = cldesavr/float(nlift)
       write(*,'(a15,F6.2)')'cldesavr = ',cldesavr
 c
       write(*,*)'minthick = ',minthick
@@ -656,30 +808,39 @@ c--------------------------------------------------
 	subroutine Bezier(bb,xt,npb)
 c--------------------------------------------------
 c
-c npb number of sections (points)
-c bb: input matrix(2,npb)
-c xt: smoothed output same dimensions
-c
+c Oct 2026: 1-D Bezier (Bernstein) smoothing
+c   bb(1..npb) : values at equally spaced design stations (input)
+c   xt(1..npb) : smoothed values at the same stations (output)
+c   evaluated with de Casteljau's algorithm at t = (i-1)/(npb-1).
+c   Because rsecsp is equally spaced in design mode, this is exactly
+c   the 2-D Bezier curve through the points (rsecsp(j), bb(j)) taken
+c   at the stations. The old version read bb as (2,0:npb) pairs and
+c   used 2(npb+1) values, i.e. data beyond nsec.
 c--------------------------------------------------
-	use mem
 c
-	real bb(2,0:npb),xt(2,0:npb)
+	integer npb, i, j, lev
+	real bb(npb), xt(npb), w(300), t
 c
-	dt =1./float(npb)
-        do i =0,npb
-           t = float(i)*dt
-           do k=1,2
-              xt(k,i) = 0.
- 	      do j=0,npb
-	         xt(k,i)= 
-     +           xt(k,i) + fnoverk(npb,j)*t**j*(1.-t)**(npb-j)*bb(k,j)
+        if (npb .lt. 3 .or. npb .gt. 300) then
+           do i = 1, npb
+              xt(i) = bb(i)
+           end do
+           write(*,*)'Bezier: no smoothing for npb = ',npb
+           return
+        end if
+c
+	do i = 1, npb
+           t = float(i-1)/float(npb-1)
+           do j = 1, npb
+              w(j) = bb(j)
+           end do
+           do lev = 1, npb-1
+              do j = 1, npb-lev
+                 w(j) = (1.-t)*w(j) + t*w(j+1)
               end do
            end do
-c          write(*,100)   t,(xt(k,i),k=1,2)
-c          write(iout,100)(xt(k),k=1,2)
-        enddo
-c
-100	FORMAT(3F12.6)
+           xt(i) = w(1)
+        end do
 c
 	return
         end
@@ -801,6 +962,8 @@ c
       do i=0,3
         thick = thick + k(i)*rred**i
       end do
+c     Oct 2026: the function result was never assigned
+      thickPoly = thick
 c
       return
       end
@@ -841,17 +1004,19 @@ c
 c
       use mem
 c
-      real chloc1, chloc2, xa, ya, dr, yas
-      real chtip
+      real chloc1, xa, ya, yas, c0, s
+      real chtip, chBe
 c
-      dr = 1.e-3
+c     Oct 2026: the tip curve is anchored at xa = rtip - tiplen with
+c     the Betz chord and its analytic slope AT xa (before: chord and a
+c     single-precision finite-difference slope, dr = 1e-5, at rloc)
 c
       chloc1 = chBe(rloc,cldes)
       xa     = rtip-tiplen
-      ya     = chloc1
-      dr     = eps
-      chloc2 = chBe(rloc+dr,cldes)
-      yas    = (chloc2 - chloc1)/dr
+      ya     = chBe(xa,cldes)
+      c0     = 16.*pi*rtip/(9.*B*cldes*tsr)
+      s      = 4./9. + (tsr*xa/rtip)**2
+      yas    = -c0*(tsr/rtip)**2*xa/s**1.5
 c
       chDes = chloc1
 c
@@ -916,12 +1081,15 @@ c--------------------------------------
 	real function fnoverk(n,k)
 c-------------------------------------
 c
-	integer n,k
+	integer n,k,kk
 c
-	if(2*k.gt.n)then k=n-k
+c       Oct 2026: in fixed form 'if(..)then k=n-k' was an assignment to
+c       a variable THENK; symmetry now on a local copy (k unchanged)
+	kk = k
+	if(2*kk.gt.n) kk = n-kk
         fnoverk = 1.
 c
-	do i=1,k
+	do i=1,kk
            t = Float(n+1-i)/Float(i)
            fnoverk = fnoverk*t
 	end do
@@ -975,55 +1143,59 @@ c       twist bend
 c----------------------------------------------------------
 	subroutine twistbend(vw,rr,adpi)
 c----------------------------------------------------------
-c
+c       Oct 2026:
+c       - search over all nseltw stations (was fixed to 12)
+c       - the same radial offset is used for the search and for the
+c         interpolation weights (stations rstw measured from the
+c         blade root: rq = rr - rtwoff, rtwoff = rroot;
+c         set rtwoff = 0 if El-Twist.dat uses absolute radii)
+c       - no extrapolation: r and wind speed are clamped to the table
+c----------------------------------------------------------
 	use mem
 c
-	real  mr, mwind
+	real vw, rr, adpi
+	real rq, vv, rtwoff, ranf, rend, vanf, vend
+	real fq11, fq12, fq21, fq22
+	integer i, nranf, nrend, nwanf, nwend
 c
 	adpi = 0.
+	if (nseltw .lt. 2 .or. icutout .lt. 4) return
 c
-c	find index of nearest location
+	rtwoff = rroot
+	rq = rr - rtwoff
+	rq = max(rstw(1), min(rq, rstw(nseltw)))
 c
-	do i =0,12
-          rtw1 = rstw(i)  +rroot
-          rtw2 = rstw(i+1)+rroot
-          if(rr.gt.rtw1.and.rr.lt.rtw2)goto 111
-        end do
+c	interval of the radial stations (rstw increasing)
 c
-111     nrend = i+1
-        nranf = i
-        ranf  = rstw(nranf)
-        rend  = rstw(nrend)
+	nranf = 1
+	do i = 1, nseltw-1
+	   if (rq .ge. rstw(i)) nranf = i
+	end do
+	nrend = nranf + 1
+	ranf  = rstw(nranf)
+	rend  = rstw(nrend)
 c
-c       find index of nearest windspeed
+c	wind speeds: columns 3 .. icutout (m/s, step 1)
 c
-        nwanf = aint(vw)
-        nwend = nwanf + 1
-        vanf  = float(nwanf)
-        vend  = float(nwend)
+	vv    = max(3., min(vw, float(icutout)))
+	nwanf = int(vv)
+	if (nwanf .ge. icutout) nwanf = icutout - 1
+	nwend = nwanf + 1
+	vanf  = float(nwanf)
+	vend  = float(nwend)
 c
 c       2D linear interpolation according to wiki
 c
-        fq11 = eltw(nranf,nwanf)
-        fq12 = eltw(nranf,nwend)
-        fq21 = eltw(nrend,nwanf)
-        fq22 = eltw(nrend,nwend)
+	fq11 = eltw(nranf,nwanf)
+	fq12 = eltw(nranf,nwend)
+	fq21 = eltw(nrend,nwanf)
+	fq22 = eltw(nrend,nwend)
 c
-	adpi =        fq22*(rr  -ranf)*(vw  -vanf)
-c	write(*,*)'1',adpi
-        adpi = adpi + fq12*(rend-rr  )*(vw  -vanf)
-c	write(*,*)'2',adpi
-        adpi = adpi + fq21*(rr  -ranf)*(vend-vw)
-c	write(*,*)'3',adpi
-        adpi = adpi + fq11*(rend-rr  )*(vend-vw)
-c	write(*,*)'4',adpi
-        adpi = adpi/((rend-ranf)*(vend-vanf))
-c
-c	write(*,*)'twist bend'
-c	write(*,*)'ra re va ve',nranf, nrend, nwanf, nwend
-c	write(*,*)'11 12 21 22',fq11,fq12,fq21,fq22
-c	write(*,*)'r1 r2 v1 v2',ranf,rend,vanf,vend
-c	write(*,*)'rr vw adpi (5)',rr,vw,adpi
+	adpi =        fq22*(rq  -ranf)*(vv  -vanf)
+	adpi = adpi + fq12*(rend-rq  )*(vv  -vanf)
+	adpi = adpi + fq21*(rq  -ranf)*(vend-vv)
+	adpi = adpi + fq11*(rend-rq  )*(vend-vv)
+	adpi = adpi/((rend-ranf)*(vend-vanf))
 c
 	return
         end
